@@ -96,3 +96,65 @@ def test_no_winner_updates_no_elo(pg_conn, client, campaign_headers):
     body = _post(client, campaign_headers, r).json()
     assert body["winner"] is None
     assert all(p["newElo"] is None for p in body["rated"])
+
+
+def test_malformed_results_are_422_not_500(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+
+    def with_(path, value):
+        bad = copy.deepcopy(RESULT)
+        target = bad
+        for k in path[:-1]:
+            target = target[k]
+        target[path[-1]] = value
+        return bad
+
+    cases = [
+        with_(["matchId"], ""), with_(["matchId"], 7), with_(["sides"], ["imperium", "remnant"]),
+        with_(["sides"], {"imperium": True, "remnant": False}), with_(["pilots"], {"p1": {}}),
+        with_(["pilots"], ["not a pilot"]), with_(["pilots", 0, "kills"], "7"), with_(["pilots", 0, "kills"], -1),
+        with_(["pilots", 0, "capDamage"], "lots"), with_(["pilots", 0, "name"], ""),
+        with_(["pilots", 0, "name"], ["Ash"]), with_(["pilots", 0, "minerKills"], 1.5),
+        with_(["startedAt"], "yesterday"), with_(["durationSec"], "612"), with_(["winner"], ["imperium"]),
+    ]
+    for bad in cases:
+        assert _post(client, campaign_headers, bad).status_code == 422, bad
+    assert client.post("/matches/spacers", json=[RESULT], headers=campaign_headers).status_code == 422
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM matches")
+        assert cur.fetchone()[0] == 0
+
+
+def test_racing_repeat_post_comes_back_as_duplicate(pg_conn, client, campaign_headers, monkeypatch):
+    """Two posts of one matchId at once: the loser hits the unique index and answers as the repeat."""
+    from stats import external_matches
+
+    apply_schema(pg_conn)
+    first = _post(client, campaign_headers).json()
+    real_find = external_matches._find_match
+    calls = []
+
+    def find_misses_once(*args):
+        calls.append(args)
+        return None if len(calls) == 1 else real_find(*args)
+
+    monkeypatch.setattr(external_matches, "_find_match", find_misses_once)
+    r = _post(client, campaign_headers)
+    assert r.status_code == 200
+    assert r.json()["duplicate"] is True and r.json()["match_id"] == first["match_id"]
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM matches")
+        assert cur.fetchone()[0] == 1
+
+
+def test_result_from_the_war_mock_server_is_accepted(pg_conn, client, campaign_headers):
+    """A result exactly as the DTA war mock (spacers_war/server.py, GET /war/result) produced it: 24 pilots,
+    16 humans and 8 player AI."""
+    import json
+    import pathlib
+
+    apply_schema(pg_conn)
+    result = json.loads((pathlib.Path(__file__).parent / "fixtures" / "spacers_mock_result.json").read_text())
+    body = _post(client, campaign_headers, result).json()
+    assert body["duplicate"] is False and body["player_ai_skipped"] == 8 and len(body["rated"]) == 16
+    assert all(p["newElo"] is not None for p in body["rated"])

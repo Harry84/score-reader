@@ -10,6 +10,9 @@ the war's own factions.
 """
 
 import hashlib
+from datetime import datetime
+
+import psycopg2
 
 from stats.player_elo import GENERAL, recompute_player_elo
 
@@ -33,27 +36,81 @@ def _player_hash(name):
     return hashlib.sha256(name.encode()).hexdigest()[:16]
 
 
+MAX_ID_LEN = 200
+MAX_NAME_LEN = 100
+MAX_PILOTS = 64
+COUNT_FIELDS = ("kills", "assists", "deaths")
+
+
+def _is_count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 and v == v and v != float("inf")
+
+
+def _parse_started_at(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidResult("startedAt must be an ISO 8601 string")
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise InvalidResult(f"startedAt {value!r} is not an ISO 8601 time")
+    return value
+
+
 def _validate(result):
+    """Shape and type checks, so a bad post is a 422 and never a 500 or a half-written match."""
+    if not isinstance(result, dict):
+        raise InvalidResult("the result must be a JSON object")
     for key in ("matchId", "sides", "pilots"):
         if key not in result:
             raise InvalidResult(f"missing {key}")
+    match_id = result["matchId"]
+    if not isinstance(match_id, str) or not match_id.strip() or len(match_id) > MAX_ID_LEN:
+        raise InvalidResult(f"matchId must be a non-empty string of at most {MAX_ID_LEN} characters")
     sides = result["sides"]
-    if len(sides) != 2 or set(sides.values()) != {0, 1}:
+    if (not isinstance(sides, dict) or len(sides) != 2 or not all(isinstance(k, str) for k in sides)
+            or not all(_is_count(v) for v in sides.values()) or set(sides.values()) != {0, 1}):
         raise InvalidResult("sides must map two factions to sides 0 and 1")
     winner = result.get("winner")
-    if winner is not None and winner not in sides:
+    if winner is not None and (not isinstance(winner, str) or winner not in sides):
         raise InvalidResult(f"winner {winner!r} is not one of the sides")
+    duration = result.get("durationSec")
+    if duration is not None and not _is_count(duration):
+        raise InvalidResult("durationSec must be a whole number of seconds")
+    if result.get("mode") is not None and not isinstance(result["mode"], str):
+        raise InvalidResult("mode must be a string")
+    _parse_started_at(result.get("startedAt"))
+    pilots = result["pilots"]
+    if not isinstance(pilots, list) or len(pilots) > MAX_PILOTS:
+        raise InvalidResult(f"pilots must be a list of at most {MAX_PILOTS}")
     seen = set()
-    for p in result["pilots"]:
-        if p.get("faction") not in sides:
+    for p in pilots:
+        if not isinstance(p, dict):
+            raise InvalidResult("each pilot must be an object")
+        if not isinstance(p.get("faction"), str) or p["faction"] not in sides:
             raise InvalidResult(f"pilot {p.get('id')!r} has an unknown faction")
-        for k in ("name", "kills", "assists", "deaths", "capDamage"):
+        for k in ("name",) + COUNT_FIELDS + ("capDamage",):
             if k not in p:
                 raise InvalidResult(f"pilot {p.get('id')!r} missing {k}")
+        name = p["name"]
+        if not isinstance(name, str) or not name.strip() or len(name) > MAX_NAME_LEN:
+            raise InvalidResult(f"pilot {p.get('id')!r} needs a name of 1 to {MAX_NAME_LEN} characters")
+        for k in COUNT_FIELDS:
+            if not _is_count(p[k]):
+                raise InvalidResult(f"pilot {name!r}: {k} must be a whole number of at least 0")
+        if p.get("minerKills") is not None and not _is_count(p["minerKills"]):
+            raise InvalidResult(f"pilot {name!r}: minerKills must be a whole number of at least 0")
+        if not _is_number(p["capDamage"]):
+            raise InvalidResult(f"pilot {name!r}: capDamage must be a number of at least 0")
         if not _is_ai(p):
-            if p["name"] in seen:
-                raise InvalidResult(f"pilot name {p['name']!r} appears twice")
-            seen.add(p["name"])
+            if name in seen:
+                raise InvalidResult(f"pilot name {name!r} appears twice")
+            seen.add(name)
 
 
 def _get_or_create_player(cur, name):
@@ -85,19 +142,45 @@ def _summary(pg_conn, match_id, duplicate, player_ai):
             "match_type": match_type, "campaign_id": campaign_id, "rated": pilots, "player_ai_skipped": player_ai}
 
 
+def _find_match(pg_conn, campaign_id, external_id):
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT id FROM matches WHERE campaign_id = %s AND external_id = %s", (campaign_id, external_id))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
 def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH_TYPE):
     """Store a Spacers result and update player Elo. Idempotent on result['matchId']."""
     _validate(result)
-    with pg_conn.cursor() as cur:
-        cur.execute("SELECT id FROM matches WHERE campaign_id = %s AND external_id = %s",
-                    (campaign_id, result["matchId"]))
-        row = cur.fetchone()
+    existing = _find_match(pg_conn, campaign_id, result["matchId"])
     player_ai = sum(1 for p in result["pilots"] if _is_ai(p))
-    if row:
-        return _summary(pg_conn, row[0], True, player_ai)
+    if existing is not None:
+        return _summary(pg_conn, existing, True, player_ai)
 
     sides = result["sides"]
     winner = SIDE_FACTIONS[sides[result["winner"]]] if result.get("winner") else None
+    for attempt in (1, 2):
+        try:
+            match_id = _insert_match(pg_conn, result, sides, winner, campaign_id, match_type)
+            break
+        except psycopg2.errors.UniqueViolation:
+            # A concurrent post won a race: either the same matchId (so this one is the repeat) or a new
+            # pilot's players row (so the retry finds it).
+            pg_conn.rollback()
+            existing = _find_match(pg_conn, campaign_id, result["matchId"])
+            if existing is not None:
+                return _summary(pg_conn, existing, True, player_ai)
+            if attempt == 2:
+                raise
+        except Exception:
+            pg_conn.rollback()
+            raise
+    recompute_player_elo(pg_conn, campaign_id, match_type)
+    return _summary(pg_conn, match_id, False, player_ai)
+
+
+def _insert_match(pg_conn, result, sides, winner, campaign_id, match_type):
+    """The match row and its human pilots' rows, in one transaction."""
     with pg_conn.cursor() as cur:
         cur.execute("""INSERT INTO matches (winner, match_type, campaign_id, turn_id, external_id,
                                             external_mode, duration_sec, match_date)
@@ -113,11 +196,10 @@ def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH
                                kills, deaths, assists, cap_ship_damage, miner_kills, flew_well, is_subbing)
                            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,false)""",
                         (match_id, pid, p["name"], _player_hash(p["name"]), SIDE_FACTIONS[sides[p["faction"]]],
-                         p["kills"], p["deaths"], p["assists"], p["capDamage"], p.get("minerKills", 0),
+                         p["kills"], p["deaths"], p["assists"], p["capDamage"], p.get("minerKills") or 0,
                          round(flew_well(p), 3)))
     pg_conn.commit()
-    recompute_player_elo(pg_conn, campaign_id, match_type)
-    return _summary(pg_conn, match_id, False, player_ai)
+    return match_id
 
 
 def lookup_elo(pg_conn, campaign_id, match_type, names):
