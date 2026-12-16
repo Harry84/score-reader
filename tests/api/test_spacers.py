@@ -6,11 +6,11 @@ RESULT = {
     "matchId": "m-1", "mode": "faction-war", "startedAt": "2026-12-16T20:00:00Z",
     "durationSec": 612, "winner": "imperium", "sides": {"imperium": 0, "remnant": 1},
     "pilots": [
-        {"id": "p1", "name": "Ash", "faction": "imperium", "bot": False, "kills": 7, "assists": 3,
+        {"id": "p1", "name": "Ash", "faction": "imperium", "playerAi": False, "kills": 7, "assists": 3,
          "deaths": 2, "capDamage": 15400, "minerKills": 4},
-        {"id": "p2", "name": "Bex", "faction": "remnant", "bot": False, "kills": 1, "assists": 0,
+        {"id": "p2", "name": "Bex", "faction": "remnant", "playerAi": False, "kills": 1, "assists": 0,
          "deaths": 5, "capDamage": 0, "minerKills": 0},
-        {"id": "p3", "name": "Botty", "faction": "remnant", "bot": True, "kills": 9, "assists": 0,
+        {"id": "p3", "name": "AI-7", "faction": "remnant", "playerAi": True, "kills": 9, "assists": 0,
          "deaths": 0, "capDamage": 0},
     ],
 }
@@ -26,14 +26,14 @@ def test_requires_api_key(pg_conn, client):
     assert client.get("/elo/players/lookup", params={"names": "Ash"}).status_code == 401
 
 
-def test_records_match_and_updates_elo_without_bots(pg_conn, client, campaign_headers):
+def test_records_match_and_updates_elo_without_player_ai(pg_conn, client, campaign_headers):
     apply_schema(pg_conn)
     r = _post(client, campaign_headers)
     assert r.status_code == 200
     body = r.json()
-    assert body["duplicate"] is False and body["winner"] == "IMPERIAL" and body["bots_skipped"] == 1
+    assert body["duplicate"] is False and body["winner"] == "IMPERIAL" and body["player_ai_skipped"] == 1
     rated = {p["name"]: p for p in body["rated"]}
-    assert set(rated) == {"Ash", "Bex"}                      # the bot is not in Elo
+    assert set(rated) == {"Ash", "Bex"}                      # the player AI is not in Elo
     assert rated["Ash"]["flewWell"] == 7 + 1.5 + 0.77 - 2   # server recomputes flewWell
     assert rated["Ash"]["newElo"] > 1000 > rated["Bex"]["newElo"]
     with pg_conn.cursor() as cur:

@@ -1,7 +1,7 @@
 """Match results posted by another game's server (the Spacers faction war),
 not read from screenshots. Same tables and the same player Elo as everything
 else: one rating per pilot, per campaign and match_type, recomputed from
-match history. Bots are recorded in the response but get no player_stats row,
+match history. Player AI are counted in the response but get no player_stats row,
 so they never enter Elo (and cannot collide with a human's name).
 
 The two war sides map onto the schema's two factions: side 0 = IMPERIAL,
@@ -19,6 +19,10 @@ DEFAULT_MATCH_TYPE = "pickup"   # the ladder the war's Elo lives on; see the end
 
 class InvalidResult(ValueError):
     pass
+
+
+def _is_ai(p):
+    return bool(p.get("playerAi", p.get("bot")))   # "bot" is the pre-rename spelling
 
 
 def flew_well(p):
@@ -46,7 +50,7 @@ def _validate(result):
         for k in ("name", "kills", "assists", "deaths", "capDamage"):
             if k not in p:
                 raise InvalidResult(f"pilot {p.get('id')!r} missing {k}")
-        if not p.get("bot"):
+        if not _is_ai(p):
             if p["name"] in seen:
                 raise InvalidResult(f"pilot name {p['name']!r} appears twice")
             seen.add(p["name"])
@@ -62,7 +66,7 @@ def _get_or_create_player(cur, name):
     return cur.fetchone()[0]
 
 
-def _summary(pg_conn, match_id, duplicate, bots):
+def _summary(pg_conn, match_id, duplicate, player_ai):
     with pg_conn.cursor() as cur:
         cur.execute("SELECT external_id, winner, match_type, campaign_id FROM matches WHERE id = %s", (match_id,))
         external_id, winner, match_type, campaign_id = cur.fetchone()
@@ -78,7 +82,7 @@ def _summary(pg_conn, match_id, duplicate, bots):
                    "newElo": float(nw) if nw is not None else None}
                   for n, f, fw, o, nw in cur.fetchall()]
     return {"match_id": match_id, "matchId": external_id, "duplicate": duplicate, "winner": winner,
-            "match_type": match_type, "campaign_id": campaign_id, "rated": pilots, "bots_skipped": bots}
+            "match_type": match_type, "campaign_id": campaign_id, "rated": pilots, "player_ai_skipped": player_ai}
 
 
 def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH_TYPE):
@@ -88,9 +92,9 @@ def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH
         cur.execute("SELECT id FROM matches WHERE campaign_id = %s AND external_id = %s",
                     (campaign_id, result["matchId"]))
         row = cur.fetchone()
-    bots = sum(1 for p in result["pilots"] if p.get("bot"))
+    player_ai = sum(1 for p in result["pilots"] if _is_ai(p))
     if row:
-        return _summary(pg_conn, row[0], True, bots)
+        return _summary(pg_conn, row[0], True, player_ai)
 
     sides = result["sides"]
     winner = SIDE_FACTIONS[sides[result["winner"]]] if result.get("winner") else None
@@ -102,7 +106,7 @@ def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH
                      result.get("mode"), result.get("durationSec"), result.get("startedAt")))
         match_id = cur.fetchone()[0]
         for p in result["pilots"]:
-            if p.get("bot"):
+            if _is_ai(p):
                 continue
             pid = _get_or_create_player(cur, p["name"])
             cur.execute("""INSERT INTO player_stats (match_id, player_id, player_name, player_hash, faction,
@@ -113,7 +117,7 @@ def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH
                          round(flew_well(p), 3)))
     pg_conn.commit()
     recompute_player_elo(pg_conn, campaign_id, match_type)
-    return _summary(pg_conn, match_id, False, bots)
+    return _summary(pg_conn, match_id, False, player_ai)
 
 
 def lookup_elo(pg_conn, campaign_id, match_type, names):
