@@ -1,0 +1,98 @@
+import copy
+
+from db.migrate_runner import apply_schema
+
+RESULT = {
+    "matchId": "m-1", "mode": "faction-war", "startedAt": "2026-12-16T20:00:00Z",
+    "durationSec": 612, "winner": "imperium", "sides": {"imperium": 0, "remnant": 1},
+    "pilots": [
+        {"id": "p1", "name": "Ash", "faction": "imperium", "bot": False, "kills": 7, "assists": 3,
+         "deaths": 2, "capDamage": 15400, "minerKills": 4},
+        {"id": "p2", "name": "Bex", "faction": "remnant", "bot": False, "kills": 1, "assists": 0,
+         "deaths": 5, "capDamage": 0, "minerKills": 0},
+        {"id": "p3", "name": "Botty", "faction": "remnant", "bot": True, "kills": 9, "assists": 0,
+         "deaths": 0, "capDamage": 0},
+    ],
+}
+
+
+def _post(client, headers, result=RESULT, **params):
+    return client.post("/matches/spacers", json=result, headers=headers, params=params)
+
+
+def test_requires_api_key(pg_conn, client):
+    apply_schema(pg_conn)
+    assert client.post("/matches/spacers", json=RESULT).status_code == 401
+    assert client.get("/elo/players/lookup", params={"names": "Ash"}).status_code == 401
+
+
+def test_records_match_and_updates_elo_without_bots(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    r = _post(client, campaign_headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["duplicate"] is False and body["winner"] == "IMPERIAL" and body["bots_skipped"] == 1
+    rated = {p["name"]: p for p in body["rated"]}
+    assert set(rated) == {"Ash", "Bex"}                      # the bot is not in Elo
+    assert rated["Ash"]["flewWell"] == 7 + 1.5 + 0.77 - 2   # server recomputes flewWell
+    assert rated["Ash"]["newElo"] > 1000 > rated["Bex"]["newElo"]
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM player_stats")
+        assert cur.fetchone()[0] == 2
+        cur.execute("SELECT duration_sec, external_mode FROM matches")
+        assert cur.fetchone() == (612, "faction-war")
+
+
+def test_repeat_post_is_idempotent(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    first = _post(client, campaign_headers).json()
+    second = _post(client, campaign_headers).json()
+    assert second["duplicate"] is True and second["match_id"] == first["match_id"]
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM matches")
+        assert cur.fetchone()[0] == 1
+        cur.execute("SELECT matches_played FROM player_elo_ratings WHERE role = 'general' AND rank = 1")
+        assert cur.fetchone()[0] == 1
+
+
+def test_elo_carries_across_matches_and_lookup(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    _post(client, campaign_headers)
+    second = copy.deepcopy(RESULT)
+    second["matchId"] = "m-2"
+    _post(client, campaign_headers, second)
+    look = client.get("/elo/players/lookup", params={"names": "Ash,Bex,Nobody"}, headers=campaign_headers).json()
+    assert look["Nobody"] is None and look["Ash"] > 1030 and look["Bex"] < 970
+    ladder = client.get("/elo/players", params={"campaign_id": "spacers", "match_type": "pickup"},
+                        headers=campaign_headers).json()
+    assert [p["name"] for p in ladder] == ["Ash", "Bex"] and ladder[0]["matches_played"] == 2
+
+
+def test_existing_player_keeps_one_rating(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    with pg_conn.cursor() as cur:
+        cur.execute("INSERT INTO players (name, player_hash) VALUES ('Ash', 'x')")
+    pg_conn.commit()
+    _post(client, campaign_headers)
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM players WHERE name = 'Ash'")
+        assert cur.fetchone()[0] == 1
+
+
+def test_bad_results_rejected(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    bad = copy.deepcopy(RESULT)
+    bad["winner"] = "pirates"
+    assert _post(client, campaign_headers, bad).status_code == 422
+    bad = copy.deepcopy(RESULT)
+    del bad["pilots"]
+    assert _post(client, campaign_headers, bad).status_code == 422
+
+
+def test_no_winner_updates_no_elo(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    r = copy.deepcopy(RESULT)
+    r["winner"] = None
+    body = _post(client, campaign_headers, r).json()
+    assert body["winner"] is None
+    assert all(p["newElo"] is None for p in body["rated"])

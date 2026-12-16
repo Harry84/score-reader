@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from api.dependencies import get_pg_conn
 from api.reads import router as reads_router
+from api.spacers import router as spacers_router
 from api.teams import router as teams_router
 from ingestion.extraction import extract_from_image_bytes
 from ingestion.workflow import (
@@ -30,6 +31,7 @@ load_dotenv()
 app = FastAPI(title="Squadrons Backend")
 app.include_router(teams_router)
 app.include_router(reads_router)
+app.include_router(spacers_router)
 
 
 class AnswerRequest(BaseModel):
