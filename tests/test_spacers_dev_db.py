@@ -37,13 +37,14 @@ def dev():
     finally:
         app.dependency_overrides.clear()
         conn.rollback()
+        scopes = [scope, scope + "-vs-ai"]
         with conn.cursor() as cur:
             for table in ("player_elo_history", "player_elo_ratings"):
-                cur.execute(f"DELETE FROM {table} WHERE campaign_id = %s", (scope,))
-            cur.execute("DELETE FROM player_stats WHERE match_id IN (SELECT id FROM matches WHERE campaign_id = %s)",
-                        (scope,))
-            cur.execute("DELETE FROM matches WHERE campaign_id = %s", (scope,))
-            cur.execute("DELETE FROM players WHERE name = ANY(%s)", (names,))
+                cur.execute(f"DELETE FROM {table} WHERE campaign_id = ANY(%s)", (scopes,))
+            cur.execute("DELETE FROM player_stats WHERE match_id IN (SELECT id FROM matches WHERE campaign_id = ANY(%s))",
+                        (scopes,))
+            cur.execute("DELETE FROM matches WHERE campaign_id = ANY(%s)", (scopes,))
+            cur.execute("DELETE FROM players WHERE name = ANY(%s) OR name LIKE %s", (names, f"ai:%:{scope}%"))
         conn.commit()
         conn.close()
 
@@ -75,14 +76,18 @@ def test_posted_match_updates_elo_in_dev_db(dev):
         assert cur.fetchone()[0] == 2
 
 
-def test_solo_match_is_stored_but_unrated(dev):
-    """Humans on one side only (one player and 23 player AI): stored, but Elo needs a human on each side."""
+def test_solo_match_rates_on_the_vs_ai_ladder_only(dev):
+    """Humans on one side only (one player and player AI): the vs-ai ladder, never the real one (D205)."""
     conn, client, scope, (_, _, solo) = dev
     headers = {"X-API-Key": config.CAMPAIGN_API_KEY}
+    vex = f"{scope}-vex"
     body = client.post("/matches/spacers", params={"campaign_id": scope}, headers=headers, json=_result("m-dev-2", [
         {"name": solo, "faction": "imperium", "playerAi": False, "kills": 6, "deaths": 0},
-        {"name": "Vex", "faction": "remnant", "playerAi": True, "kills": 0, "deaths": 6},
+        {"name": vex, "faction": "remnant", "playerAi": True, "kills": 0, "deaths": 6},
     ])).json()
-    assert body["rated"][0]["name"] == solo and body["rated"][0]["newElo"] is None
-    look = client.get("/elo/players/lookup", params={"names": solo, "campaign_id": scope}, headers=headers).json()
-    assert look[solo] is None
+    assert body["ladder"] == "vs-ai"
+    rated = {p["name"]: p for p in body["rated"]}
+    assert rated[solo]["newElo"] > rated[solo]["oldElo"] and rated[f"ai:remnant:{vex}"]["newElo"] < 1000
+    assert client.get("/elo/players/lookup", params={"names": solo, "campaign_id": scope}, headers=headers).json()[solo] is None
+    look = client.get("/elo/players/lookup", params={"names": solo, "campaign_id": scope + "-vs-ai"}, headers=headers).json()
+    assert look[solo] == rated[solo]["newElo"]

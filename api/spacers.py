@@ -31,6 +31,7 @@ def lookup_player_elo(
     match_type: str = DEFAULT_MATCH_TYPE,
     pg_conn=Depends(get_pg_conn),
 ):
-    """names: comma-separated pilot names -> {name: rating or null}."""
+    """names: comma-separated pilot names -> {name: rating or null}. The vs-ai ladder is campaign_id=<campaign>-vs-ai
+    (e.g. spacers-vs-ai), where player AI are named ai:<faction>:<callsign>."""
     wanted = [n.strip() for n in names.split(",") if n.strip()]
     return lookup_elo(pg_conn, campaign_id, match_type, wanted)

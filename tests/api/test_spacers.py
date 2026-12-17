@@ -158,3 +158,80 @@ def test_result_from_the_war_mock_server_is_accepted(pg_conn, client, campaign_h
     body = _post(client, campaign_headers, result).json()
     assert body["duplicate"] is False and body["player_ai_skipped"] == 8 and len(body["rated"]) == 16
     assert all(p["newElo"] is not None for p in body["rated"])
+
+
+# ---------------------------------------------------------------- the vs-ai ladder (Spacers D205)
+
+def _solo(match_id, winner="imperium", you="Solo"):
+    """You plus player AI against a squad of player AI: the vs-ai ladder."""
+    pilots = [{"id": "p01", "name": you, "faction": "imperium", "playerAi": False, "kills": 3, "assists": 1,
+               "deaths": 1, "capDamage": 0, "minerKills": 0}]
+    for i, n in enumerate(["Lark", "Pike"], 2):
+        pilots.append({"id": f"p{i:02d}", "name": n, "faction": "imperium", "playerAi": True, "kills": 1,
+                       "assists": 0, "deaths": 1, "capDamage": 0})
+    for i, n in enumerate(["Nettle", "Onyx", "Pyre"], 4):
+        pilots.append({"id": f"p{i:02d}", "name": n, "faction": "remnant", "playerAi": True, "kills": 1,
+                       "assists": 0, "deaths": 2, "capDamage": 0})
+    return {"matchId": match_id, "mode": "faction-war", "startedAt": f"2026-12-17T20:{len(match_id):02d}:00Z",
+            "durationSec": 600, "winner": winner, "sides": {"imperium": 0, "remnant": 1}, "pilots": pilots}
+
+
+def _scopes(pg_conn):
+    with pg_conn.cursor() as cur:
+        cur.execute("SELECT campaign_id, count(*) FROM player_elo_ratings WHERE role = 'general' GROUP BY campaign_id")
+        return dict(cur.fetchall())
+
+
+def test_solo_match_rates_on_the_vs_ai_ladder_only(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    body = _post(client, campaign_headers, _solo("solo-1")).json()
+    assert body["ladder"] == "vs-ai" and body["campaign_id"] == "spacers-vs-ai" and body["player_ai_skipped"] == 0
+    rated = {p["name"]: p for p in body["rated"]}
+    assert set(rated) == {"Solo", "ai:imperium:Lark", "ai:imperium:Pike", "ai:remnant:Nettle", "ai:remnant:Onyx",
+                          "ai:remnant:Pyre"}
+    assert rated["Solo"]["newElo"] > 1000 > rated["ai:remnant:Onyx"]["newElo"]
+    assert rated["ai:imperium:Lark"]["newElo"] > 1000, "your AI wingmen win with you"
+    assert _scopes(pg_conn) == {"spacers-vs-ai": 6}, "the real ladder is untouched"
+    real = client.get("/elo/players/lookup", params={"names": "Solo"}, headers=campaign_headers).json()
+    assert real == {"Solo": None}
+    vs_ai = client.get("/elo/players/lookup", params={"names": "Solo,ai:remnant:Onyx", "campaign_id": "spacers-vs-ai"},
+                       headers=campaign_headers).json()
+    assert vs_ai["Solo"] == rated["Solo"]["newElo"] and vs_ai["ai:remnant:Onyx"] == rated["ai:remnant:Onyx"]["newElo"]
+    # The repeat is the duplicate, in the same scope.
+    again = _post(client, campaign_headers, _solo("solo-1")).json()
+    assert again["duplicate"] is True and again["ladder"] == "vs-ai"
+
+
+def test_beating_the_same_ai_again_and_again_pays_less(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    gains, enemy = [], []
+    for n in range(6):
+        body = _post(client, campaign_headers, _solo(f"solo-{n:02d}")).json()
+        r = {p["name"]: p for p in body["rated"]}
+        gains.append(r["Solo"]["newElo"] - r["Solo"]["oldElo"])
+        enemy.append(r["ai:remnant:Nettle"]["newElo"])
+    assert all(a > b for a, b in zip(gains, gains[1:])), gains
+    assert all(a > b for a, b in zip(enemy, enemy[1:])), "the beaten AI keep their (falling) ratings"
+
+
+def test_pvp_match_with_ai_fill_leaves_the_vs_ai_ladder_alone(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    _post(client, campaign_headers, _solo("solo-a"))
+    before = client.get("/elo/players/lookup", params={"names": "Ash,ai:remnant:Nettle", "campaign_id": "spacers-vs-ai"},
+                        headers=campaign_headers).json()
+    body = _post(client, campaign_headers).json()            # Ash and Bex, one a side, plus a player AI
+    assert body["ladder"] == "pvp" and body["player_ai_skipped"] == 1
+    assert {p["name"] for p in body["rated"]} == {"Ash", "Bex"}
+    after = client.get("/elo/players/lookup", params={"names": "Ash,ai:remnant:Nettle", "campaign_id": "spacers-vs-ai"},
+                       headers=campaign_headers).json()
+    assert after == before and after["Ash"] is None
+    assert _scopes(pg_conn) == {"spacers-vs-ai": 6, "spacers": 2}
+
+
+def test_ai_names_are_kept_for_player_ai(pg_conn, client, campaign_headers):
+    apply_schema(pg_conn)
+    bad = _solo("solo-x", you="ai:imperium:Lark")
+    assert _post(client, campaign_headers, bad).status_code == 422
+    twin = _solo("solo-y")
+    twin["pilots"][2]["name"] = "Lark"
+    assert _post(client, campaign_headers, twin).status_code == 422

@@ -4,6 +4,15 @@ else: one rating per pilot, per campaign and match_type, recomputed from
 match history. Player AI are counted in the response but get no player_stats row,
 so they never enter Elo (and cannot collide with a human's name).
 
+Two ladders that never mix (Spacers D205):
+- "pvp" (the campaign_id itself, e.g. spacers): a match with a human pilot on each side. Humans only; player AI
+  are counted in the response but get no player_stats row.
+- "vs-ai" (campaign_id + "-vs-ai"): a match with humans on one side only and player AI filling the squads (a solo
+  match). Everyone is rated, the player AI as persistent pilots named ai:<faction>:<callsign>, so beating the same
+  stand-ins over and over lowers them and the human gains less each time. Same Elo (team average, K 32).
+A match with humans on both sides never touches the vs-ai ladder, and a solo match never touches the pvp one.
+flewWell is stored and returned but is not part of the Elo (the team result is).
+
 The two war sides map onto the schema's two factions: side 0 = IMPERIAL,
 side 1 = REBEL. That is only the storage encoding; it has nothing to do with
 the war's own factions.
@@ -18,6 +27,8 @@ from stats.player_elo import GENERAL, recompute_player_elo
 
 SIDE_FACTIONS = {0: "IMPERIAL", 1: "REBEL"}
 DEFAULT_MATCH_TYPE = "pickup"   # the ladder the war's Elo lives on; see the endpoint's match_type
+VS_AI_SUFFIX = "-vs-ai"
+AI_PREFIX = "ai:"
 
 
 class InvalidResult(ValueError):
@@ -26,6 +37,26 @@ class InvalidResult(ValueError):
 
 def _is_ai(p):
     return bool(p.get("playerAi", p.get("bot")))   # "bot" is the pre-rename spelling
+
+
+def ai_key(p):
+    """A player AI pilot's persistent name on the vs-ai ladder."""
+    return f"{AI_PREFIX}{p['faction']}:{p['name']}"
+
+
+def ladder_of(result):
+    """'pvp' (humans on both sides) or 'vs-ai' (humans on one side, player AI in the squads)."""
+    pilots = result["pilots"]
+    human_sides = {p["faction"] for p in pilots if not _is_ai(p)}
+    if len(human_sides) >= 2:
+        return "pvp"
+    if human_sides and any(_is_ai(p) for p in pilots):
+        return "vs-ai"
+    return "pvp"
+
+
+def scope_of(campaign_id, ladder):
+    return campaign_id + VS_AI_SUFFIX if ladder == "vs-ai" else campaign_id
 
 
 def flew_well(p):
@@ -108,9 +139,15 @@ def _validate(result):
         if not _is_number(p["capDamage"]):
             raise InvalidResult(f"pilot {name!r}: capDamage must be a number of at least 0")
         if not _is_ai(p):
+            if name.startswith(AI_PREFIX):
+                raise InvalidResult(f"pilot name {name!r}: '{AI_PREFIX}' names are kept for player AI")
             if name in seen:
                 raise InvalidResult(f"pilot name {name!r} appears twice")
             seen.add(name)
+    if ladder_of(result) == "vs-ai":
+        keys = [ai_key(p) for p in pilots if _is_ai(p)]
+        if len(keys) != len(set(keys)):
+            raise InvalidResult("two player AI of one faction share a callsign")
 
 
 def _get_or_create_player(cur, name):
@@ -123,7 +160,7 @@ def _get_or_create_player(cur, name):
     return cur.fetchone()[0]
 
 
-def _summary(pg_conn, match_id, duplicate, player_ai):
+def _summary(pg_conn, match_id, duplicate, player_ai, ladder="pvp"):
     with pg_conn.cursor() as cur:
         cur.execute("SELECT external_id, winner, match_type, campaign_id FROM matches WHERE id = %s", (match_id,))
         external_id, winner, match_type, campaign_id = cur.fetchone()
@@ -139,7 +176,8 @@ def _summary(pg_conn, match_id, duplicate, player_ai):
                    "newElo": float(nw) if nw is not None else None}
                   for n, f, fw, o, nw in cur.fetchall()]
     return {"match_id": match_id, "matchId": external_id, "duplicate": duplicate, "winner": winner,
-            "match_type": match_type, "campaign_id": campaign_id, "rated": pilots, "player_ai_skipped": player_ai}
+            "match_type": match_type, "campaign_id": campaign_id, "rated": pilots, "ladder": ladder,
+            "player_ai_skipped": player_ai if ladder == "pvp" else 0}
 
 
 def _find_match(pg_conn, campaign_id, external_id):
@@ -152,16 +190,18 @@ def _find_match(pg_conn, campaign_id, external_id):
 def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH_TYPE):
     """Store a Spacers result and update player Elo. Idempotent on result['matchId']."""
     _validate(result)
+    ladder = ladder_of(result)
+    campaign_id = scope_of(campaign_id, ladder)
     existing = _find_match(pg_conn, campaign_id, result["matchId"])
     player_ai = sum(1 for p in result["pilots"] if _is_ai(p))
     if existing is not None:
-        return _summary(pg_conn, existing, True, player_ai)
+        return _summary(pg_conn, existing, True, player_ai, ladder)
 
     sides = result["sides"]
     winner = SIDE_FACTIONS[sides[result["winner"]]] if result.get("winner") else None
     for attempt in (1, 2):
         try:
-            match_id = _insert_match(pg_conn, result, sides, winner, campaign_id, match_type)
+            match_id = _insert_match(pg_conn, result, sides, winner, campaign_id, match_type, ladder == "vs-ai")
             break
         except psycopg2.errors.UniqueViolation:
             # A concurrent post won a race: either the same matchId (so this one is the repeat) or a new
@@ -169,18 +209,18 @@ def record_external_match(pg_conn, result, campaign_id, match_type=DEFAULT_MATCH
             pg_conn.rollback()
             existing = _find_match(pg_conn, campaign_id, result["matchId"])
             if existing is not None:
-                return _summary(pg_conn, existing, True, player_ai)
+                return _summary(pg_conn, existing, True, player_ai, ladder)
             if attempt == 2:
                 raise
         except Exception:
             pg_conn.rollback()
             raise
     recompute_player_elo(pg_conn, campaign_id, match_type)
-    return _summary(pg_conn, match_id, False, player_ai)
+    return _summary(pg_conn, match_id, False, player_ai, ladder)
 
 
-def _insert_match(pg_conn, result, sides, winner, campaign_id, match_type):
-    """The match row and its human pilots' rows, in one transaction."""
+def _insert_match(pg_conn, result, sides, winner, campaign_id, match_type, rate_ai=False):
+    """The match row and its rated pilots' rows (humans; on the vs-ai ladder the player AI too), in one transaction."""
     with pg_conn.cursor() as cur:
         cur.execute("""INSERT INTO matches (winner, match_type, campaign_id, turn_id, external_id,
                                             external_mode, duration_sec, match_date)
@@ -189,8 +229,9 @@ def _insert_match(pg_conn, result, sides, winner, campaign_id, match_type):
                      result.get("mode"), result.get("durationSec"), result.get("startedAt")))
         match_id = cur.fetchone()[0]
         for p in result["pilots"]:
-            if _is_ai(p):
+            if _is_ai(p) and not rate_ai:
                 continue
+            p = dict(p, name=ai_key(p)) if _is_ai(p) else p
             pid = _get_or_create_player(cur, p["name"])
             cur.execute("""INSERT INTO player_stats (match_id, player_id, player_name, player_hash, faction,
                                kills, deaths, assists, cap_ship_damage, miner_kills, flew_well, is_subbing)

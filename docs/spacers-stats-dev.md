@@ -46,8 +46,12 @@ TEST_DATABASE_URL=postgresql://spacers:spacers-dev@localhost:55433/spacers_stats
 CAMPAIGN_API_KEY=spacers-dev-key python -m pytest tests/test_spacers_dev_db.py -s
 ```
 
-## Rating rule to know
+## Two ladders (Spacers D205)
 
-Elo only moves for a match with a human pilot on **each** side (`stats/player_elo.py` skips a match with an empty
-side; player AI never count). A solo match (one player against 23 player AI) is stored, but the pilot stays unrated
-and the game says so on its end screen.
+- **pvp** (`campaign_id=spacers`): a match with a human pilot on each side. Humans only; player AI are left out.
+- **vs-ai** (`campaign_id=spacers-vs-ai`): a match with humans on one side only and player AI in the squads (a
+  solo match). Everyone is rated, the player AI as persistent pilots named `ai:<faction>:<callsign>`. Beat the same
+  stand-ins again and again and they drop, so you gain less.
+- They never mix: a pvp match (even with AI filling the squads) leaves vs-ai alone, and a solo match leaves pvp
+  alone. Same Elo for both (team average, K 32, start 1000). `flewWell` is stored but is not part of the Elo.
+- The reply to a post says which: `"ladder": "pvp" | "vs-ai"`, and `campaign_id` names the scope it went to.
