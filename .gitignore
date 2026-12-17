@@ -66,3 +66,5 @@ Screenshots/**
 
 # Ignore todo
 todo.txt
+# local dev env files (db/spacers_dev.py)
+.env.*
